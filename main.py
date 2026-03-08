@@ -1,96 +1,76 @@
 """
 日本株ポートフォリオチーム - メインオーケストレーター
 
-専門エージェントチームを統括し、毎日の日本株分析と
-最適ポートフォリオ提案を自動生成します。
+Anthropic APIを使ったマルチエージェントパイプライン。
+4つの専門エージェントが順番に分析を行い、最適ポートフォリオを提案します。
 """
 
-import anyio
+import os
 from datetime import datetime
 from pathlib import Path
 
+import anthropic
 from dotenv import load_dotenv
 
-from claude_agent_sdk import (
-    ClaudeAgentOptions,
-    ResultMessage,
-    SystemMessage,
-    query,
+from agents import (
+    NEWS_COLLECTOR_PROMPT,
+    MARKET_ANALYST_PROMPT,
+    STOCK_SCREENER_PROMPT,
+    PORTFOLIO_OPTIMIZER_PROMPT,
+    ORCHESTRATOR_SYSTEM,
 )
-
-from agents import PORTFOLIO_TEAM_AGENTS
 
 load_dotenv()
 
+MODEL = "claude-opus-4-6"
 REPORTS_DIR = Path("reports")
-SYSTEM_PROMPT = """あなたは日本株ポートフォリオ管理チームのリーダー（チーフ・インベストメント・オフィサー）です。
 
-あなたの役割：
-- 専門エージェントチームを効果的に指揮する
-- 各エージェントの分析結果を統合・検証する
-- 投資家に価値ある洞察を提供する
-- リスクと機会のバランスを適切に評価する
-
-常に客観的・中立的な立場で分析し、具体的で実行可能な推奨を提供してください。"""
+WEB_SEARCH_TOOLS = [
+    {"type": "web_search_20260209", "name": "web_search"},
+    {"type": "web_fetch_20260209", "name": "web_fetch"},
+]
 
 
-def _build_orchestrator_prompt(today: str) -> str:
-    return f"""
-今日は{today}です。日本株ポートフォリオチームを指揮して、本日の投資分析を実施してください。
+def run_agent(client: anthropic.Anthropic, name: str, system: str, prompt: str) -> str:
+    """エージェントを実行し、最終テキストを返す"""
+    print(f"  → {name} 起動中...")
+    messages = [{"role": "user", "content": prompt}]
 
-## 実行手順
+    while True:
+        response = client.messages.create(
+            model=MODEL,
+            max_tokens=8096,
+            thinking={"type": "adaptive"},
+            system=system,
+            tools=WEB_SEARCH_TOOLS,
+            messages=messages,
+        )
 
-**Step 1: 情報収集**
-`news-collector` エージェントを呼び出して、本日の最新市場情報を収集してください。
+        # ツール使用ループ
+        if response.stop_reason == "tool_use":
+            messages.append({"role": "assistant", "content": response.content})
+            tool_results = []
+            for block in response.content:
+                if block.type == "tool_result":
+                    tool_results.append({
+                        "type": "tool_result",
+                        "tool_use_id": block.tool_use_id,
+                        "content": block.content,
+                    })
+            if tool_results:
+                messages.append({"role": "user", "content": tool_results})
+            continue
 
-**Step 2: 市場分析**
-`market-analyst` エージェントに収集された情報を渡し、市場トレンドと投資環境を分析させてください。
-
-**Step 3: 銘柄スクリーニング**
-`stock-screener` エージェントに市場分析結果を踏まえて投資有望銘柄を選定させてください。
-
-**Step 4: ポートフォリオ最適化**
-`portfolio-optimizer` エージェントにすべての分析結果を統合させ、最適ポートフォリオを構築させてください。
-
-## 最終レポートの形式
-
-チーム全員の分析を統合し、以下の構成で包括的なレポートを作成してください：
-
----
-# 🇯🇵 日本株ポートフォリオレポート
-**作成日**: {today}
-
-## 📊 エグゼクティブサマリー
-3-5行で本日の市場環境と推奨ポートフォリオの核心を要約
-
-## 🌏 市場概況
-### 主要指数
-### セクター動向
-### マクロ環境
-
-## 🔍 投資テーマと機会
-本日注目すべき投資テーマ（2-3テーマ）
-
-## 💼 推奨ポートフォリオ
-### コア保有銘柄
-### サテライト銘柄
-### キャッシュ比率
-
-## ⚠️ リスク要因
-### 短期リスク
-### 中期リスク
-
-## 📅 今後の注目イベント
-今後2-4週間の重要イベント・指標発表
-
-## 💡 アクションプラン
-今週実施すべき具体的なアクション
----
-
-各エージェントを順番に呼び出し、前のエージェントの出力を次のエージェントに渡してください。"""
+        # 完了 - テキストを返す
+        text = ""
+        for block in response.content:
+            if hasattr(block, "text"):
+                text += block.text
+        print(f"  ✓ {name} 完了")
+        return text
 
 
-async def run_portfolio_analysis() -> str:
+def run_portfolio_analysis() -> str:
     today = datetime.now().strftime("%Y-%m-%d")
     REPORTS_DIR.mkdir(exist_ok=True)
 
@@ -98,42 +78,112 @@ async def run_portfolio_analysis() -> str:
     print(f"  🇯🇵 日本株ポートフォリオチーム")
     print(f"  📅 分析日: {today}")
     print(f"{'='*60}\n")
-    print("エージェントチームを起動中...\n")
 
-    result_text = ""
-    session_id = None
+    client = anthropic.Anthropic(api_key=os.environ.get("ANTHROPIC_API_KEY"))
 
-    async for message in query(
-        prompt=_build_orchestrator_prompt(today),
-        options=ClaudeAgentOptions(
-            allowed_tools=["Agent", "WebSearch", "WebFetch"],
-            agents=PORTFOLIO_TEAM_AGENTS,
-            system_prompt=SYSTEM_PROMPT,
-            model="claude-opus-4-6",
-            max_turns=60,
-        ),
-    ):
-        if isinstance(message, SystemMessage) and message.subtype == "init":
-            session_id = message.session_id
-            print(f"セッションID: {session_id}\n")
+    # Step 1: 情報収集
+    print("📡 Step 1/4: 情報収集")
+    news = run_agent(
+        client,
+        "news-collector",
+        NEWS_COLLECTOR_PROMPT,
+        f"今日は{today}です。日本株市場の最新情報を収集してください。",
+    )
 
-        if isinstance(message, ResultMessage):
-            result_text = message.result
-            _print_and_save_report(result_text, today)
+    # Step 2: 市場分析
+    print("\n📊 Step 2/4: 市場分析")
+    analysis = run_agent(
+        client,
+        "market-analyst",
+        MARKET_ANALYST_PROMPT,
+        f"以下の市場情報をもとに分析を行ってください。\n\n{news}",
+    )
 
-    return result_text
+    # Step 3: 銘柄スクリーニング
+    print("\n🔍 Step 3/4: 銘柄スクリーニング")
+    stocks = run_agent(
+        client,
+        "stock-screener",
+        STOCK_SCREENER_PROMPT,
+        f"以下の市場分析をもとに投資有望銘柄を選定してください。\n\n{analysis}",
+    )
 
+    # Step 4: ポートフォリオ最適化
+    print("\n💼 Step 4/4: ポートフォリオ最適化")
+    portfolio = run_agent(
+        client,
+        "portfolio-optimizer",
+        PORTFOLIO_OPTIMIZER_PROMPT,
+        f"以下のチーム分析結果を統合して最適ポートフォリオを構築してください。\n\n## 市場情報\n{news}\n\n## 市場分析\n{analysis}\n\n## 候補銘柄\n{stocks}",
+    )
 
-def _print_and_save_report(report: str, today: str) -> None:
+    # 最終レポート生成
+    print("\n📝 最終レポート作成中...")
+    final_report = client.messages.create(
+        model=MODEL,
+        max_tokens=8096,
+        system=ORCHESTRATOR_SYSTEM,
+        messages=[{
+            "role": "user",
+            "content": f"""以下の4チームの分析結果を統合し、最終投資レポートを作成してください。
+
+## 市場情報（news-collector）
+{news}
+
+## 市場分析（market-analyst）
+{analysis}
+
+## 候補銘柄（stock-screener）
+{stocks}
+
+## 推奨ポートフォリオ（portfolio-optimizer）
+{portfolio}
+
+---
+以下の形式でレポートをまとめてください：
+
+# 🇯🇵 日本株ポートフォリオレポート
+**作成日**: {today}
+
+## 📊 エグゼクティブサマリー
+
+## 🌏 市場概況
+### 主要指数
+### セクター動向
+### マクロ環境
+
+## 🔍 注目投資テーマ
+
+## 💼 推奨ポートフォリオ
+### コア保有銘柄
+### サテライト銘柄
+### キャッシュ比率
+
+## ⚠️ リスク要因
+
+## 📅 今後の注目イベント
+
+## 💡 アクションプラン"""
+        }],
+    )
+
+    report_text = ""
+    for block in final_report.content:
+        if hasattr(block, "text"):
+            report_text += block.text
+
+    # 保存・表示
     print("\n" + "=" * 60)
     print("  📊 分析完了 - 最終レポート")
     print("=" * 60 + "\n")
-    print(report)
+    print(report_text)
 
     report_path = REPORTS_DIR / f"portfolio_report_{today}.md"
-    report_path.write_text(report, encoding="utf-8")
+    report_path.write_text(report_text, encoding="utf-8")
     print(f"\n✅ レポートを保存しました: {report_path}")
+
+    return report_text
 
 
 if __name__ == "__main__":
-    anyio.run(run_portfolio_analysis)
+    run_portfolio_analysis()
